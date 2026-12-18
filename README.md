@@ -45,7 +45,8 @@ together if you move the project.
 
 ```
 slowcontrol_cli.py [-r NAME[:VALUE] ...] [CHIP] [--list | --read | --write]
-                   [--url URL] [--train TRAIN] [--no-cache]
+                   [--url URL] [--train TRAIN ...] [--hwcfg HWCFG] [--deactivate]
+                   [--no-cache]
 ```
 
 ### Selecting registers: `-r`
@@ -133,7 +134,7 @@ slowcontrol_cli.py --list --vtrx
 ```
 
 **`--read`** and **`--write`** send the config to the server and print the `data`
-field of the JSON response (as YAML). Both need `--train`.
+field of the JSON response (as YAML). Both need at least one `--train`.
 
 ```bash
 slowcontrol_cli.py --read --train 2 -r '*pusm_state'
@@ -154,14 +155,79 @@ They POST `conf.yaml` as the multipart field `file` to:
 anything other than HTTP 200, or cannot be reached, the tool prints the error and
 exits with status 1. Requests time out after 30 seconds.
 
+`--train` can be repeated. `--read` / `--write` then run on each train in turn, and
+each result is printed under a `train N:` heading. The tool stops at the first train
+that fails.
+
+```bash
+slowcontrol_cli.py --read --train 0 --train 1 -r '*pusm_state'
+```
+
 `--list`, `--read` and `--write` cannot be combined.
+
+### Starting the server: `--hwcfg`
+
+`--hwcfg HWCFG` starts the server with a hardware config and attaches the trains
+given with `--train`. It sends, in order:
+
+| Request | JSON body |
+|---|---|
+| `POST {URL}/cassettes` | `{"hardware_cfg": HWCFG}` |
+| `POST {URL}/cassettes/attach` | `{"trains": ["0", "1", ...]}` |
+
+and prints `Server is running...` after the first succeeds. Train names are sent as
+strings. If either request fails, the tool prints the error and exits with status 1.
+
+Use it on its own just to set up:
+
+```bash
+slowcontrol_cli.py --hwcfg cfg/hw.yaml --train 0 --train 1
+```
+
+or together with `--read` / `--write`. The setup runs first, then the read or
+write on each train:
+
+```bash
+slowcontrol_cli.py --hwcfg cfg/hw.yaml --train 0 --train 1 --read -r '*pusm_state'
+```
+
+The `-r` registers are checked before anything is sent, so a typo doesn't leave the
+server half set up. `--hwcfg` needs at least one `--train` and cannot be used with
+`--list`.
+
+### Shutting the server down: `--deactivate`
+
+`--deactivate` deactivates all trains and removes the cassettes. It sends, in order:
+
+| Request | JSON body |
+|---|---|
+| `POST {URL}/cassettes/deactivate_all` | `{"trains": []}` |
+| `DELETE {URL}/cassettes` | |
+
+and prints `Server deactivated.` when both succeed. It needs neither `-r` nor
+`--train`:
+
+```bash
+slowcontrol_cli.py --deactivate
+```
+
+It always runs **last**, so one command can set up, work and tear down:
+
+```bash
+slowcontrol_cli.py --hwcfg cfg/hw.yaml --train 0 --write -r '*pusm_run:1' --deactivate
+```
+
+If an earlier `--hwcfg`, `--read` or `--write` request fails, the error is printed
+and `--deactivate` still runs, so the server isn't left running; the exit status is
+then 1. It is skipped only when the arguments are invalid (exit status 2), because
+nothing has been sent to the server. `--deactivate` cannot be used with `--list`.
 
 ### Exit status
 
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | `--read` / `--write` request failed or returned a non-200 status |
+| 1 | A `--hwcfg`, `--read`, `--write` or `--deactivate` request failed or returned an error status |
 | 2 | Bad arguments: unknown register, bad value, missing `-r` or `--train` |
 
 ## Register maps
@@ -192,8 +258,13 @@ config = build_config(["ClocksAndResets.Global.pusm_run", "*pusm_state"], paths)
 file_conf = build_file_conf(config)   # {"file": ("conf.yaml", b"...")}
 ```
 
-`slowcontrol_config.client.send(url, train, ctype, "read" | "write", file_conf)` does
-the REST request and returns the response's `data`.
+`slowcontrol_config.client` has the REST requests:
+
+- `send(url, train, ctype, "read" | "write", file_conf)` returns the response's `data`.
+- `start_cassettes(url, hwcfg)` and `attach_trains(url, trains)` do the `--hwcfg` setup.
+- `deactivate(url)` does the `--deactivate` teardown.
+
+All of them raise `RequestError` on failure.
 
 ## Adding a chip
 
@@ -232,7 +303,7 @@ slowcontrol_config/
   chips.py                      chip list: maps, flags, server types
   regmap.py                     map loading, cache, name/pattern matching
   config.py                     -r parsing, config and file_conf building
-  client.py                     REST read/write
+  client.py                     REST requests: setup, read, write, teardown
   cli.py                        command line arguments
   reg_maps/                     register maps (copied from swamp-cpp)
 tests/test_slowcontrol_config.py

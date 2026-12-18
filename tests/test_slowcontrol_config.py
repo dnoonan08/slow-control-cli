@@ -158,6 +158,11 @@ class FakeResponse:
     def json(self):
         return self._payload
 
+    def raise_for_status(self):
+        import requests
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {self.status_code}", response=self)
+
 
 @pytest.fixture
 def fake_post(monkeypatch):
@@ -165,11 +170,22 @@ def fake_post(monkeypatch):
     calls = []
     response = {"value": FakeResponse(200, {"data": {"ClocksAndResets": {"Global": {"pusm_state": 8}}}})}
 
-    def post(url, files=None, timeout=None):
-        calls.append((url, files))
+    def post(url, files=None, json=None, timeout=None):
+        calls.append((url, files if files is not None else json))
+        for fragment, resp in response.get("by_url", {}).items():
+            if url.endswith(fragment):
+                return resp
+        return response["value"]
+
+    def delete(url, timeout=None):
+        calls.append((url, "DELETE"))
+        for fragment, resp in response.get("by_url", {}).items():
+            if url.endswith(fragment):
+                return resp
         return response["value"]
 
     monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "delete", delete)
     return calls, response
 
 
@@ -209,3 +225,123 @@ def test_non_200_is_error(fake_post, capsys):
 def test_list_and_read_are_exclusive():
     with pytest.raises(SystemExit):
         make_parser().parse_args(["--list", "--read"])
+
+
+# --hwcfg and several trains
+
+HW = "http://localhost:8082/micromanager"
+
+
+def test_hwcfg_alone_starts_and_attaches(fake_post, capsys):
+    calls, _ = fake_post
+    assert main(["--hwcfg", "cfg/system.yaml", "--train", "0", "--train", "1"]) is None
+    assert calls == [
+        (f"{HW}/cassettes", {"hardware_cfg": "cfg/system.yaml"}),
+        (f"{HW}/cassettes/attach", {"trains": ["0", "1"]}),
+    ]
+    assert capsys.readouterr().out == "Server is running...\n"
+
+
+def test_hwcfg_then_read_on_each_train(fake_post, capsys):
+    calls, _ = fake_post
+    data = main(["--hwcfg", "hw.yaml", "--read", "--train", "0", "--train", "1", "-r", "*pusm_state", "--no-cache"])
+    assert [c[0] for c in calls] == [
+        f"{HW}/cassettes", f"{HW}/cassettes/attach",
+        f"{HW}/chips/train/0/type/econ_d/function/read",
+        f"{HW}/chips/train/1/type/econ_d/function/read",
+    ]
+    out = capsys.readouterr().out
+    assert out.startswith("Server is running...\ntrain 0:\n")
+    assert "train 1:" in out
+    assert set(data) == {"0", "1"}
+
+
+def test_hwcfg_failure_stops_before_attach(fake_post, capsys):
+    calls, response = fake_post
+    response["by_url"] = {"/cassettes": FakeResponse(500, text="bad cfg")}
+    with pytest.raises(SystemExit) as exc:
+        main(["--hwcfg", "hw.yaml", "--train", "0"])
+    assert exc.value.code == 1
+    assert len(calls) == 1
+    captured = capsys.readouterr()
+    assert "HTTP 500" in captured.err and "bad cfg" in captured.err
+    assert "Server is running" not in captured.out
+
+
+def test_attach_failure_is_error(fake_post, capsys):
+    _, response = fake_post
+    response["by_url"] = {"/attach": FakeResponse(404, text="no train")}
+    with pytest.raises(SystemExit) as exc:
+        main(["--hwcfg", "hw.yaml", "--train", "7"])
+    assert exc.value.code == 1
+    assert "no train" in capsys.readouterr().err
+
+
+def test_bad_register_fails_before_hwcfg(fake_post):
+    calls, _ = fake_post
+    with pytest.raises(SystemExit) as exc:
+        main(["--hwcfg", "hw.yaml", "--read", "--train", "0", "-r", "Nope.x", "--no-cache"])
+    assert exc.value.code == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("argv", [
+    ["--hwcfg", "hw.yaml"],                               # no --train
+    ["--hwcfg", "hw.yaml", "--train", "0", "--list"],     # not with --list
+    ["--read", "--train", "0"],                           # --read still needs -r
+])
+def test_hwcfg_argument_errors(argv):
+    with pytest.raises(SystemExit) as exc:
+        main(argv + ["--no-cache"])
+    assert exc.value.code == 2
+
+
+# --deactivate
+
+DEACTIVATE_CALLS = [
+    (f"{HW}/cassettes/deactivate_all", {"trains": []}),
+    (f"{HW}/cassettes", "DELETE"),
+]
+
+
+def test_deactivate_alone(fake_post, capsys):
+    calls, _ = fake_post
+    assert main(["--deactivate"]) is None
+    assert calls == DEACTIVATE_CALLS
+    assert capsys.readouterr().out == "Server deactivated.\n"
+
+
+def test_deactivate_runs_last(fake_post, capsys):
+    calls, _ = fake_post
+    main(["--hwcfg", "hw.yaml", "--train", "0", "--write", "-r", "*pusm_run:1", "--deactivate", "--no-cache"])
+    assert [c[0] for c in calls[:3]] == [
+        f"{HW}/cassettes", f"{HW}/cassettes/attach", f"{HW}/chips/train/0/type/econ_d/function/configure"]
+    assert calls[3:] == DEACTIVATE_CALLS
+    assert capsys.readouterr().out.endswith("Server deactivated.\n")
+
+
+def test_deactivate_runs_after_failed_read(fake_post, capsys):
+    calls, response = fake_post
+    response["by_url"] = {"/function/read": FakeResponse(500, text="read broke")}
+    with pytest.raises(SystemExit) as exc:
+        main(["--read", "--train", "0", "-r", "*pusm_state", "--deactivate", "--no-cache"])
+    assert exc.value.code == 1
+    assert calls[1:] == DEACTIVATE_CALLS
+    captured = capsys.readouterr()
+    assert "read broke" in captured.err
+    assert "Server deactivated." in captured.out
+
+
+def test_deactivate_failure_is_error(fake_post, capsys):
+    _, response = fake_post
+    response["by_url"] = {"/deactivate_all": FakeResponse(500, text="stuck")}
+    with pytest.raises(SystemExit) as exc:
+        main(["--deactivate"])
+    assert exc.value.code == 1
+    assert "stuck" in capsys.readouterr().err
+
+
+def test_deactivate_not_with_list(fake_post):
+    with pytest.raises(SystemExit) as exc:
+        main(["--list", "--deactivate", "--no-cache"])
+    assert exc.value.code == 2

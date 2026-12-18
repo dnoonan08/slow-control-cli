@@ -10,7 +10,7 @@ from typing import Any
 import yaml
 
 from .chips import CHIPS, DEFAULT_CHIP, DEFAULT_FLAG
-from .client import DEFAULT_URL, RequestError, send
+from .client import DEFAULT_URL, RequestError, attach_trains, deactivate, send, start_cassettes
 from .config import build_config, build_file_conf, parse_spec
 from .regmap import RegisterError, dotted, load_register_paths, resolve
 
@@ -50,9 +50,18 @@ def make_parser() -> argparse.ArgumentParser:
     action.add_argument("--write", dest="action", action="store_const", const="write",
                         help="Write (configure) the registers on the server and print the returned data.")
 
-    server = p.add_argument_group("server (for --read / --write)")
+    server = p.add_argument_group("server (for --hwcfg / --read / --write / --deactivate)")
     server.add_argument("--url", default=DEFAULT_URL, help=f"Server base URL (default: {DEFAULT_URL}).")
-    server.add_argument("--train", help="Train to address (required for --read / --write).")
+    server.add_argument("--train", action="append", default=[],
+                        help="Train to address. Repeatable; --read/--write run on each train. "
+                             "Required for --hwcfg, --read and --write.")
+    server.add_argument("--hwcfg", metavar="HWCFG",
+                        help="Start the server with this hardware config and attach the --train "
+                             "trains before anything else. Can be used without -r.")
+    server.add_argument("--deactivate", action="store_true",
+                        help="Deactivate all trains and shut the server's cassettes down after "
+                             "everything else (runs even if an earlier request failed). "
+                             "Can be used without -r or --train.")
 
     p.add_argument("--no-cache", action="store_true", help="Don't read/write the register index cache.")
     return p
@@ -69,40 +78,84 @@ def _list_registers(specs: list[str], paths: list[tuple[Any, ...]]) -> list[str]
     return list(seen)
 
 
-def main(argv: list[str] | None = None) -> Any:
-    """Run the CLI. Returns the printed result: the register list for --list, the
-    server's ``data`` for --read/--write, otherwise ``file_conf``."""
-    parser = make_parser()
-    args = parser.parse_args(argv)
-    chip_name, ctype = args.target
-
-    if args.action != "list" and not args.register:
-        parser.error("at least one -r/--register is required")
-    if args.action in ("read", "write") and not args.train:
-        parser.error(f"--train is required with --{args.action}")
-
-    paths = load_register_paths(CHIPS[chip_name], use_cache=not args.no_cache)
-    try:
-        if args.action == "list":
-            names = _list_registers(args.register, paths)
-            sys.stdout.write("".join(n + "\n" for n in names))
-            return names
-        config = build_config(args.register, paths)
-    except (RegisterError, ValueError) as e:
-        parser.error(str(e))
-
-    file_conf = build_file_conf(config)
-    if args.action is None:
-        sys.stdout.write(file_conf["file"][1].decode("utf-8"))
-        return file_conf
-
-    try:
-        data = send(args.url, args.train, ctype, args.action, file_conf)
-    except RequestError as e:
-        print(f"error: {e}", file=sys.stderr)
-        sys.exit(1)
+def _print_data(data: Any) -> None:
     if isinstance(data, (dict, list)):
         sys.stdout.write(yaml.safe_dump(data, sort_keys=False))
     else:
         print(data)
-    return data
+
+
+def main(argv: list[str] | None = None) -> Any:
+    """Run the CLI. Returns the printed result: the register list for --list, the
+    server's ``data`` for --read/--write (a ``{train: data}`` dict when several
+    trains are given), ``None`` for --hwcfg / --deactivate on their own, otherwise
+    ``file_conf``."""
+    parser = make_parser()
+    args = parser.parse_args(argv)
+    chip_name, ctype = args.target
+
+    setup_only = args.action is None and (args.hwcfg or args.deactivate)
+    for flag in ("hwcfg", "deactivate"):
+        if getattr(args, flag) and args.action == "list":
+            parser.error(f"--{flag} cannot be used with --list")
+    if args.action != "list" and not args.register and not setup_only:
+        parser.error("at least one -r/--register is required")
+    if (args.action in ("read", "write") or args.hwcfg) and not args.train:
+        parser.error(f"--train is required with --{args.action or 'hwcfg'}")
+
+    # Validate registers before touching the server.
+    file_conf = None
+    if args.register or args.action == "list":
+        paths = load_register_paths(CHIPS[chip_name], use_cache=not args.no_cache)
+        try:
+            if args.action == "list":
+                names = _list_registers(args.register, paths)
+                sys.stdout.write("".join(n + "\n" for n in names))
+                return names
+            file_conf = build_file_conf(build_config(args.register, paths))
+        except (RegisterError, ValueError) as e:
+            parser.error(str(e))
+
+    result: Any = None
+    failed = False
+    try:
+        result = _run(args, ctype, file_conf)
+    except RequestError as e:
+        print(f"error: {e}", file=sys.stderr)
+        failed = True
+
+    # Teardown runs last, even if an earlier request failed.
+    if args.deactivate:
+        try:
+            deactivate(args.url)
+            print("Server deactivated.")
+        except RequestError as e:
+            print(f"error: {e}", file=sys.stderr)
+            failed = True
+
+    if failed:
+        sys.exit(1)
+    return result
+
+
+def _run(args: argparse.Namespace, ctype: str, file_conf: dict[str, tuple[str, bytes]] | None) -> Any:
+    """Setup, then print the config or read/write it. Raises RequestError on failure."""
+    if args.hwcfg:
+        start_cassettes(args.url, args.hwcfg)
+        print("Server is running...")
+        attach_trains(args.url, args.train)
+
+    if file_conf is None:
+        return None
+    if args.action is None:
+        sys.stdout.write(file_conf["file"][1].decode("utf-8"))
+        return file_conf
+
+    results = {}
+    for train in args.train:
+        data = send(args.url, train, ctype, args.action, file_conf)
+        if len(args.train) > 1:
+            print(f"train {train}:")
+        _print_data(data)
+        results[train] = data
+    return results if len(args.train) > 1 else results[args.train[0]]
