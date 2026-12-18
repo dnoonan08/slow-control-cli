@@ -1,0 +1,7 @@
+# Separate repository (gitlab.cern.ch/hgcal-daq-sw/.../swamp-cpp); register maps are copied into slowcontrol_config/reg_maps
+swamp-cpp/
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
