@@ -79,8 +79,27 @@ def _list_registers(specs: list[str], paths: list[tuple[Any, ...]]) -> list[str]
 
 
 def _print_data(data: Any) -> None:
-    if isinstance(data, (dict, list)):
+    """Print the server's ``data``.
+
+    The server returns one entry per chip whose value is already YAML text. That
+    text is printed as-is, indented under the chip name: dumping it again would
+    escape it into one quoted string, and re-parsing it would change keys such as
+    ``00``/``01`` into numbers.
+    """
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(value, str) and "\n" in value.strip("\n"):
+                print(f"{key}:")
+                for line in value.rstrip("\n").split("\n"):
+                    print(f"  {line}" if line else "")
+            elif isinstance(value, str):
+                print(f"{key}: {value}")
+            else:
+                sys.stdout.write(yaml.safe_dump({key: value}, sort_keys=False))
+    elif isinstance(data, list):
         sys.stdout.write(yaml.safe_dump(data, sort_keys=False))
+    elif isinstance(data, str):
+        print(data.rstrip("\n"))
     else:
         print(data)
 

@@ -134,7 +134,17 @@ slowcontrol_cli.py --list --vtrx
 ```
 
 **`--read`** and **`--write`** send the config to the server and print the `data`
-field of the JSON response (as YAML). Both need at least one `--train`.
+field of the JSON response. Both need at least one `--train`. The server returns
+YAML text for each chip, and that text is printed exactly as sent, indented under the
+chip name:
+
+```
+E1_LD1-econd_e1:
+  ClocksAndResets:
+    Global:
+      pusm_run: 1
+      pusm_state: 8
+```
 
 ```bash
 slowcontrol_cli.py --read --train 2 -r '*pusm_state'

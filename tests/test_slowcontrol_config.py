@@ -345,3 +345,32 @@ def test_deactivate_not_with_list(fake_post):
     with pytest.raises(SystemExit) as exc:
         main(["--list", "--deactivate", "--no-cache"])
     assert exc.value.code == 2
+
+
+# Output of --read / --write results
+
+CHIP_TEXT = "ClocksAndResets:\n  Global:\n    test_output_select:\n      00: 0\n      08: 1\n    pusm_state: 8"
+
+
+def test_chip_yaml_text_printed_verbatim(fake_post, capsys):
+    _, response = fake_post
+    response["value"] = FakeResponse(200, {"data": {"E1_LD1-econd_e1": CHIP_TEXT}})
+    data = main(["--read", "--train", "E1_LD1", "-r", "Clocks*", "--no-cache"])
+    assert capsys.readouterr().out == (
+        "E1_LD1-econd_e1:\n"
+        "  ClocksAndResets:\n"
+        "    Global:\n"
+        "      test_output_select:\n"
+        "        00: 0\n"
+        "        08: 1\n"
+        "      pusm_state: 8\n"
+    )
+    assert data == {"E1_LD1-econd_e1": CHIP_TEXT}  # returned unchanged
+
+
+def test_several_chips_each_get_a_header(fake_post, capsys):
+    _, response = fake_post
+    response["value"] = FakeResponse(200, {"data": {
+        "chip_a": "X:\n  y: 1\n", "chip_b": "X:\n  y: 2", "status": "ok"}})
+    main(["--read", "--train", "T", "-r", "*pusm_state", "--no-cache"])
+    assert capsys.readouterr().out == "chip_a:\n  X:\n    y: 1\nchip_b:\n  X:\n    y: 2\nstatus: ok\n"
